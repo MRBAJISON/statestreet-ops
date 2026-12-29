@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, lte, or, sql } from 'drizzle-orm';
 import type { AppUser } from './auth';
 import type {
   CreateCreditSaleInput,
@@ -10,6 +10,7 @@ import type {
   InventoryCreditDecisionInput,
   RedeemCreditNoteInput,
 } from './contracts/customer-transactions';
+import { moneyToCents } from './contracts/shared';
 import { db } from './db';
 import {
   categories,
@@ -27,6 +28,7 @@ import {
   stores,
 } from './db/foundation-schema';
 import { HttpError, sessionUserId } from './server-errors';
+import { getDailyCustomerCollections } from './reporting/collections';
 import { resolveActingStore } from './store-access';
 
 const STORE_TRANSACTION_READERS = new Set(['owner', 'finance', 'commercial', 'operations', 'inventory', 'store-manager']);
@@ -197,6 +199,13 @@ async function storeFilter(user: AppUser, requestedStoreId?: number) {
   return null;
 }
 
+export async function dailyCollectionsForUser(user: AppUser, storeId: number, date: string) {
+  if (!STORE_TRANSACTION_READERS.has(user.role)) throw new HttpError(403, 'Forbidden');
+  const store = await storeFilter(user, storeId);
+  if (!store) throw new HttpError(400, 'Choose a store');
+  return getDailyCustomerCollections(store.id, date);
+}
+
 export async function listCustomerTransactions(
   user: AppUser,
   requestedStoreId?: number,
@@ -223,7 +232,12 @@ export async function listCustomerTransactions(
     );
     creditSaleConditions.push(
       includeOpenCreditSales
-        ? or(eq(customerCreditSales.businessDate, businessDate), inArray(customerCreditSales.status, ['open', 'partial']))!
+        ? or(
+            eq(customerCreditSales.businessDate, businessDate),
+            and(lte(customerCreditSales.businessDate, businessDate), inArray(customerCreditSales.status, ['open', 'partial'])),
+            inArray(customerCreditSales.id, db.select({ id: customerCreditSalePayments.creditSaleId })
+              .from(customerCreditSalePayments).where(eq(customerCreditSalePayments.businessDate, businessDate)))
+          )!
         : eq(customerCreditSales.businessDate, businessDate)
     );
   }
@@ -559,6 +573,27 @@ async function requireCreditPaymentAccess(user: AppUser, storeId: number) {
   }
 }
 
+// Both payment paths write the Finance entry in the same statement as the receipt.
+function creditPaymentCash(actor: number) {
+  return sql`
+    insert into cash_transactions (
+      business_date, direction, category, amount, reference, description,
+      source_type, source_id, created_by_user_id, updated_by_user_id
+    )
+    select payment.business_date, 'inflow', 'credit-sale-collection', payment.amount, payment.reference,
+      concat('Credit sale payment from ', sale.customer_name), 'customer-credit-sale-payment', payment.id, ${actor}, ${actor}
+    from created_payment payment join updated_sale sale on sale.id = payment.credit_sale_id
+    returning id
+  `;
+}
+
+async function validateCreditPayment(payment: NonNullable<CreateCreditSaleInput['initialPayment']>) {
+  if (!(Number(payment.amount) > 0)) throw new HttpError(400, 'Enter a positive payment');
+  const [method] = await db.select({ id: paymentMethods.id }).from(paymentMethods)
+    .where(and(eq(paymentMethods.id, payment.paymentMethodId), eq(paymentMethods.active, true))).limit(1);
+  if (!method) throw new HttpError(400, 'Choose an active payment method');
+}
+
 export async function createCreditSale(user: AppUser, input: CreateCreditSaleInput) {
   const store = await requireStoreManager(user, input.storeId);
   const actor = sessionUserId(user.id);
@@ -591,9 +626,17 @@ export async function createCreditSale(user: AppUser, input: CreateCreditSaleInp
     };
   });
   const totalValue = moneyString(items.reduce((sum, item) => sum + Number(item.lineValue), 0));
+  const payment = input.initialPayment;
+  if (payment) {
+    await validateCreditPayment(payment);
+    if (moneyToCents(payment.amount) > moneyToCents(totalValue)) {
+      throw new HttpError(400, 'Payment exceeds the credit sale total');
+    }
+  }
+  const paid = payment?.amount ?? '0.00';
   const itemsJson = JSON.stringify(items);
   const result = await db.execute(sql`
-    with created_sale as (
+    with updated_sale as (
       insert into customer_credit_sales (
         store_id, daily_report_id, business_date, customer_name, customer_phone, receipt_number,
         due_date, total_value, open_value, status, created_by_user_id, updated_by_user_id
@@ -602,42 +645,58 @@ export async function createCreditSale(user: AppUser, input: CreateCreditSaleInp
         ${store.id},
         (select report.id from daily_reports report where report.store_id = ${store.id} and report.business_date = ${input.businessDate}::date limit 1),
         ${input.businessDate}, ${input.customerName}, ${input.customerPhone ?? null}, ${input.receiptNumber ?? null},
-        ${input.dueDate ?? null}, ${totalValue}, ${totalValue}, 'open', ${actor}, ${actor}
+        ${input.dueDate ?? null}, ${totalValue}, ${totalValue}::numeric - ${paid}::numeric,
+        case when ${paid}::numeric = 0 then 'open' when ${paid}::numeric = ${totalValue}::numeric then 'settled' else 'partial' end,
+        ${actor}, ${actor}
       )
       returning *
     ), created_items as (
       insert into customer_credit_sale_items (credit_sale_id, category_id, product_id, product_name, quantity, unit_price, line_value)
       select sale.id, item."categoryId", item."productId", item."productName", item.quantity, item."unitPrice", item."lineValue"
-      from created_sale sale
+      from updated_sale sale
       cross join jsonb_to_recordset(${itemsJson}::jsonb) as item(
         "categoryId" bigint, "productId" bigint, "productName" text, quantity integer,
         "unitPrice" numeric(14, 2), "lineValue" numeric(14, 2)
       )
       returning id
+    ), created_payment as (
+      insert into customer_credit_sale_payments (
+        credit_sale_id, store_id, business_date, amount, payment_method_id, reference, created_by_user_id
+      )
+      select sale.id, sale.store_id, sale.business_date, ${paid}, ${payment?.paymentMethodId ?? null},
+        ${payment?.reference ?? null}, ${actor}
+      from updated_sale sale where ${paid}::numeric > 0
+      returning *
+    ), cash as (
+      ${creditPaymentCash(actor)}
     ), audit as (
       insert into audit_events (entity_type, entity_id, action, actor_user_id, after, metadata)
       select 'customer-credit-sale', sale.id, 'create', ${actor},
         jsonb_build_object('status', sale.status, 'totalValue', sale.total_value, 'openValue', sale.open_value),
-        jsonb_build_object('storeId', sale.store_id, 'itemCount', (select count(*) from created_items))
-      from created_sale sale
+        jsonb_strip_nulls(jsonb_build_object('storeId', sale.store_id, 'itemCount', (select count(*) from created_items),
+          'paymentId', (select id from created_payment), 'amount', (select amount from created_payment),
+          'cashTransactionId', (select id from cash)))
+      from updated_sale sale
     )
-    select id from created_sale
+    select id, (select id from created_payment) as payment_id from updated_sale
   `);
-  const id = Number((result.rows[0] as { id?: number | string } | undefined)?.id ?? 0);
-  if (!id) throw new HttpError(400, 'Credit sale could not be recorded');
-  return id;
+  const row = result.rows[0] as { id: string | number; payment_id: string | number | null } | undefined;
+  if (!row) throw new HttpError(400, 'Credit sale could not be recorded');
+  return { id: Number(row.id), paymentId: row.payment_id ? Number(row.payment_id) : undefined };
 }
 
 export async function addCreditSalePayment(user: AppUser, creditSaleId: number, input: CreditSalePaymentInput) {
   const [sale] = await db.select({ storeId: customerCreditSales.storeId }).from(customerCreditSales).where(eq(customerCreditSales.id, creditSaleId)).limit(1);
   if (!sale) throw new HttpError(404, 'Credit sale not found');
   await requireCreditPaymentAccess(user, sale.storeId);
+  await validateCreditPayment(input);
   const actor = sessionUserId(user.id);
   const result = await db.execute(sql`
     with before_sale as materialized (
       select * from customer_credit_sales sale
       where sale.id = ${creditSaleId}
         and sale.status in ('open', 'partial')
+        and sale.business_date <= ${input.businessDate}::date
         and sale.open_value >= ${input.amount}::numeric
       for update
     ), created_payment as (
@@ -656,14 +715,7 @@ export async function addCreditSalePayment(user: AppUser, creditSaleId: number, 
       where sale.id = before.id
       returning sale.*
     ), cash as (
-      insert into cash_transactions (
-        business_date, direction, category, amount, reference, description,
-        source_type, source_id, created_by_user_id, updated_by_user_id
-      )
-      select payment.business_date, 'inflow', 'credit-sale-collection', payment.amount, payment.reference,
-        concat('Credit sale payment from ', sale.customer_name), 'customer-credit-sale-payment', payment.id, ${actor}, ${actor}
-      from created_payment payment join updated_sale sale on sale.id = payment.credit_sale_id
-      returning id
+      ${creditPaymentCash(actor)}
     ), audit as (
       insert into audit_events (entity_type, entity_id, action, actor_user_id, before, after, metadata)
       select 'customer-credit-sale', sale.id, 'settle', ${actor}, to_jsonb(before), to_jsonb(sale),
@@ -676,7 +728,7 @@ export async function addCreditSalePayment(user: AppUser, creditSaleId: number, 
     from updated_sale sale join created_payment payment on payment.credit_sale_id = sale.id
   `);
   const row = result.rows[0] as { id?: number | string; payment_id?: number | string; open_value?: number | string; status?: string } | undefined;
-  if (!row?.id || !row.payment_id) throw new HttpError(409, 'Payment exceeds the outstanding balance or the credit sale is already settled');
+  if (!row?.id || !row.payment_id) throw new HttpError(409, 'Check the payment date and outstanding balance. The sale may already be settled.');
   return { id: Number(row.id), paymentId: Number(row.payment_id), status: row.status ?? 'partial', openValue: Number(row.open_value ?? 0) };
 }
 
@@ -710,6 +762,11 @@ export async function getCreditSalePaymentReceipt(user: AppUser, creditSaleId: n
     customerPhone: customerCreditSales.customerPhone,
     originalReceiptNumber: customerCreditSales.receiptNumber,
     paymentDate: customerCreditSalePayments.businessDate,
+    // Preserve the balance at issue when an earlier receipt is downloaded again.
+    remainingBalance: sql<string>`${customerCreditSales.totalValue} - (
+      select sum(p.amount) from customer_credit_sale_payments p
+      where p.credit_sale_id = ${customerCreditSales.id} and p.id <= ${customerCreditSalePayments.id}
+    )`,
     amount: customerCreditSalePayments.amount,
     paymentMethodName: paymentMethods.name,
     reference: customerCreditSalePayments.reference,
@@ -726,9 +783,6 @@ export async function getCreditSalePaymentReceipt(user: AppUser, creditSaleId: n
   const itemRows = await db.select({ categoryName: categories.name, productName: customerCreditSaleItems.productName, quantity: customerCreditSaleItems.quantity, lineValue: customerCreditSaleItems.lineValue })
     .from(customerCreditSaleItems).innerJoin(categories, eq(categories.id, customerCreditSaleItems.categoryId))
     .where(eq(customerCreditSaleItems.creditSaleId, creditSaleId)).orderBy(customerCreditSaleItems.id);
-  const [sale] = await db.select({ totalValue: customerCreditSales.totalValue, openValue: customerCreditSales.openValue })
-    .from(customerCreditSales).where(eq(customerCreditSales.id, creditSaleId)).limit(1);
-  if (!sale) return null;
   return {
     receiptNumber: `RCP-${row.storeCode}-${row.paymentId}`,
     creditNumber: `CR-${row.storeCode}-${row.saleId}`,
@@ -742,8 +796,8 @@ export async function getCreditSalePaymentReceipt(user: AppUser, creditSaleId: n
     amount: numberValue(row.amount),
     paymentMethodName: row.paymentMethodName,
     reference: row.reference,
-    previousBalance: numberValue(sale.openValue) + numberValue(row.amount),
-    remainingBalance: numberValue(sale.openValue),
+    previousBalance: Number(moneyString(numberValue(row.remainingBalance) + numberValue(row.amount))),
+    remainingBalance: numberValue(row.remainingBalance),
     items: itemRows.map((item) => ({ categoryName: item.categoryName, productName: item.productName, quantity: item.quantity, lineValue: numberValue(item.lineValue) })),
   };
 }

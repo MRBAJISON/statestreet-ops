@@ -184,6 +184,7 @@ describe('daily report form helpers', () => {
     const draft = createDailyReportDraft('2026-07-10', references);
     draft.sales[0] = { ...draft.sales[0], unitsSold: '3', grossRevenue: '120' };
     draft.noSales = true;
+    expect(calculateDailyReportTotals(draft)).toMatchObject({ netCents: 0, paymentVarianceCents: 0 });
     expect(buildDailyReportInput(draft, 'draft').sales).toEqual([]);
   });
 

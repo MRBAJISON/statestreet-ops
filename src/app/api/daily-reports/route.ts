@@ -91,6 +91,7 @@ export async function GET(req: NextRequest) {
           managerName: managerNameColumn,
           businessDate: dailyReports.businessDate,
           status: dailyReports.status,
+          noSales: dailyReports.noSales,
           transactions: dailyReports.transactions,
           footfall: dailyReports.footfall,
           totalCustomers: dailyReports.totalCustomers,

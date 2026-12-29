@@ -32,6 +32,12 @@ export const creditSaleItemSchema = z.object({
   }
 });
 
+const creditPaymentDetails = z.object({
+  amount: moneySchema.refine((value) => Number(value) > 0, 'Enter a positive payment'),
+  paymentMethodId: requiredIdSchema,
+  reference: optionalText(120),
+});
+
 export const createCreditSaleSchema = z.object({
   type: z.literal('credit-sale'),
   businessDate: dateSchema,
@@ -40,6 +46,7 @@ export const createCreditSaleSchema = z.object({
   customerPhone: optionalText(40),
   receiptNumber: optionalText(120),
   dueDate: dateSchema.optional(),
+  initialPayment: creditPaymentDetails.optional(),
   items: z.array(creditSaleItemSchema).min(1).max(50),
 }).superRefine((value, ctx) => {
   if (value.dueDate && value.dueDate < value.businessDate) {
@@ -51,13 +58,10 @@ export const createCreditSaleSchema = z.object({
   }
 });
 
-export const creditSalePaymentSchema = z.object({
+export const creditSalePaymentSchema = creditPaymentDetails.extend({
   type: z.literal('credit-sale'),
   action: z.literal('payment'),
   businessDate: dateSchema,
-  amount: moneySchema,
-  paymentMethodId: requiredIdSchema,
-  reference: optionalText(120),
 });
 
 export const creditNoteItemSchema = z.object({

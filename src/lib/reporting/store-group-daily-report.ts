@@ -1,3 +1,4 @@
+import type { CollectionLine } from '../collections';
 import type { DailyReportRecord } from '../contracts/daily-report';
 import { getDailyReportsForStorePeriod } from '../daily-reports';
 import { getDailyStoreReportSupplement, type DailyStoreReportCustomerRequest } from './daily-store-report';
@@ -48,6 +49,7 @@ export interface StoreGroupDailyReport {
     creditSales: number;
   };
   transactionSummary: CustomerTransactionSummary;
+  collectionLines: CollectionLine[];
   target: number;
   achievementPercent: number;
   surplus: number;
@@ -108,6 +110,7 @@ export async function getStoreGroupDailyReport(
   const stores: StoreGroupDailyStoreSplit[] = [];
   const outstanding: StoreGroupDailyReport['outstanding'] = [];
   const categoryTotals = new Map<number, StoreGroupDailyCategory>();
+  const collectionLines: CollectionLine[] = [];
   const paymentTotals = new Map<number, number>();
   const productsSold: StoreGroupDailyReport['productsSold'] = [];
   const customerRequests: StoreGroupDailyReport['customerRequests'] = [];
@@ -167,6 +170,7 @@ export async function getStoreGroupDailyReport(
     }
 
     if (!counted) continue;
+    collectionLines.push(...supplement.collectionLines);
 
     totals.transactions += transactions;
     totals.footfall += report.footfall;
@@ -223,6 +227,7 @@ export async function getStoreGroupDailyReport(
     stores: stores.sort((left, right) => left.storeName.localeCompare(right.storeName)),
     totals,
     transactionSummary,
+    collectionLines,
     target,
     achievementPercent,
     surplus: totals.netRevenue - target,

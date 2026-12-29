@@ -1,3 +1,4 @@
+import { combineCollections } from '@/lib/collections';
 import { Document, Page, StyleSheet, Text, View } from '@react-pdf/renderer';
 import type { DailyReportRecord } from '@/lib/contracts/daily-report';
 import type { DailyStoreReportSupplement } from '@/lib/reporting/daily-store-report';
@@ -116,6 +117,8 @@ export function DailyStoreReportDocument({
     }))
   );
 
+  const collected = combineCollections(report.payments, supplement.collectionLines, paymentMethodNames);
+
   return (
     <Document title={`${report.storeName} daily report ${report.businessDate}`}>
       <Page size="A4" style={styles.page}>
@@ -170,9 +173,6 @@ export function DailyStoreReportDocument({
             {supplement.transactionSummary.creditSales > 0 ? (
               <View style={styles.row}><Text style={styles.rowLabel}>Credit sales</Text><Text style={styles.rowValue}>+ {formatMoney(supplement.transactionSummary.creditSales, currency)}</Text></View>
             ) : null}
-            {supplement.transactionSummary.creditCollections > 0 ? (
-              <View style={styles.row}><Text style={styles.rowLabel}>Credit payments collected</Text><Text style={styles.rowValue}>+ {formatMoney(supplement.transactionSummary.creditCollections, currency)}</Text></View>
-            ) : null}
             {supplement.transactionSummary.approvedCredits > 0 ? (
               <View style={styles.row}><Text style={styles.rowLabel}>Approved credit notes</Text><Text style={{ ...styles.rowValue, ...styles.rowValueDiscount }}>- {formatMoney(supplement.transactionSummary.approvedCredits, currency)}</Text></View>
             ) : null}
@@ -186,12 +186,28 @@ export function DailyStoreReportDocument({
               <View style={styles.row}><Text style={styles.rowLabel}>Deposit refunds</Text><Text style={{ ...styles.rowValue, ...styles.rowValueDiscount }}>- {formatMoney(supplement.transactionSummary.depositRefunds, currency)}</Text></View>
             ) : null}
             <View style={styles.rowSubtotal}><Text style={styles.rowLabelBold}>Net Sales</Text><Text style={{ ...styles.rowValue, ...styles.rowLabelBold }}>{formatMoney(net, currency)}</Text></View>
-            {report.payments.map((line, index) => (
-              <View key={line.paymentMethodId} style={index === report.payments.length - 1 ? styles.rowLast : styles.row}>
-                <Text style={styles.rowLabel}>{paymentMethodNames.get(line.paymentMethodId) ?? `Method ${line.paymentMethodId}`}</Text>
-                <Text style={styles.rowValue}>{formatMoney(Number(line.amount), currency)}</Text>
+          </View>
+        </View>
+
+        <View style={styles.section} wrap={false}>
+          <Text style={styles.sectionTitle}>COLLECTIONS BY PAYMENT METHOD</Text>
+          <View style={styles.card}>
+            {collected.methods.map((method) => (
+              <View key={method.id ?? 'unknown'} style={styles.row}>
+                <Text style={styles.rowLabel}>{method.name}</Text>
+                <Text style={styles.rowValue}>{formatMoney(method.cents / 100, currency)}</Text>
               </View>
             ))}
+            <View style={styles.rowSubtotal}>
+              <Text style={styles.rowLabelBold}>Total collected</Text>
+              <Text style={{ ...styles.rowValue, ...styles.rowLabelBold }}>{formatMoney(collected.totalCents / 100, currency)}</Text>
+            </View>
+            {collected.sources.credit > 0 ? (
+              <View style={styles.rowLast}>
+                <Text style={styles.rowLabel}>Included credit payments</Text>
+                <Text style={styles.rowValue}>{formatMoney(collected.sources.credit / 100, currency)}</Text>
+              </View>
+            ) : null}
           </View>
         </View>
 

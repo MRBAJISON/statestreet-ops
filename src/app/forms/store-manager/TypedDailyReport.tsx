@@ -33,6 +33,7 @@ import {
   upsertDailyReport,
 } from '@/lib/daily-report-form';
 import { CategoryProductLines } from './CategoryProductLines';
+import { DailyCollections, useDailyCollections } from '@/components/forms/DailyCollections';
 import { CustomerTransactionsTabs } from '@/components/forms/store-manager/CustomerTransactionsTabs';
 import { downloadFile } from '@/lib/download-file';
 import { cn } from '@/lib/utils';
@@ -157,6 +158,7 @@ export default function TypedDailyReport({
     () => new Map(data?.references.paymentMethods.map((method) => [method.id, method.name]) ?? []),
     [data]
   );
+  const collections = useDailyCollections(data?.references.store?.id, selectedDate, draft?.payments ?? [], paymentNames);
   const totals = useMemo(() => (draft ? calculateDailyReportTotals(draft) : null), [draft]);
   const locked = currentReport?.status === 'approved';
   const correctingSubmission = currentReport?.status === 'submitted';
@@ -184,17 +186,6 @@ export default function TypedDailyReport({
       payments: current.payments.map((line) => line.paymentMethodId === paymentMethodId ? { ...line, amount: value } : line),
     } : current);
   }
-
-  const updateCreditSales = useCallback((creditByCategory: Map<number, number>) => {
-    if (!creditByCategory.size) return;
-    setDraft((current) => current ? {
-      ...current,
-      sales: current.sales.map((line) => ({
-        ...line,
-        creditSales: (creditByCategory.get(line.categoryId) ?? 0).toFixed(2),
-      })),
-    } : current);
-  }, []);
 
   function updateProducts(categoryId: number, products: DailyProductDraftRow[]) {
     setDraft((current) => current ? {
@@ -274,6 +265,7 @@ export default function TypedDailyReport({
       });
       if (!response.ok) throw new Error(await responseError(response));
       const result = (await response.json()) as DailyReportMutationResponse;
+      collections.refresh();
       const localRecord = createSavedDailyReportRecord(input, result.report, data.references, currentReport);
       try {
         await loadReports(selectedDate);
@@ -376,24 +368,34 @@ export default function TypedDailyReport({
         <Alert><LockKeyhole /><AlertTitle>Report locked</AlertTitle><AlertDescription>Finance must reopen this approved report before it can be changed.</AlertDescription></Alert>
       ) : null}
 
-      <section className="surface grid overflow-hidden grid-cols-2 lg:grid-cols-6">
+      <section className="surface grid grid-cols-2 overflow-hidden sm:grid-cols-3 2xl:grid-cols-7">
         {[
           ['Gross sales', totals.grossCents, 'text-chart-1'],
           ['Net sales', totals.netCents, 'text-primary'],
           ['Returns', totals.returnCents, 'text-chart-3'],
-          ['Credit sales', totals.creditCents, 'text-chart-5'],
-          ['Payments', totals.paymentsCents, 'text-chart-4'],
+          ['Credit sales', collections.totals ? collections.creditSalesCents : null, 'text-chart-5'],
+          ['Sales payments', totals.paymentsCents, 'text-chart-4'],
           ['Variance', totals.paymentVarianceCents, paymentBalanced ? 'text-primary' : 'text-destructive'],
-        ].map(([label, cents, tone], index) => (
-          <div key={String(label)} className={cn('min-w-0 px-4 py-3', index > 0 && 'border-l', index > 1 && 'max-lg:border-t', index === 2 && 'max-lg:border-l-0')}>
+        ].map(([label, cents, tone]) => (
+          <div key={String(label)} className="min-w-0 border-b border-r px-3 py-3">
             <p className="text-xs text-muted-foreground">{label}</p>
-            <p className={cn('mt-1 truncate text-sm font-semibold', tone)} title={money(Number(cents), org.currency)}>{money(Number(cents), org.currency)}</p>
+            <p className={cn('mt-1 truncate text-sm font-semibold', tone)} title={cents == null ? undefined : money(Number(cents), org.currency)}>
+              {cents == null ? '—' : money(Number(cents), org.currency)}
+            </p>
           </div>
         ))}
+        <div className="col-span-2 bg-primary/5 px-3 py-3 sm:col-span-3 2xl:col-span-1">
+          <p className="text-xs font-medium text-primary">Total collected</p>
+          <p className="mt-1 text-sm font-semibold tabular-nums text-primary">
+            {collections.totals && draft.businessDate === selectedDate
+              ? money(collections.totals.totalCents, org.currency)
+              : collections.error ? 'Unavailable' : '…'}
+          </p>
+        </div>
       </section>
 
       <Tabs defaultValue="sales" className="gap-5">
-        <TabsList>
+        <TabsList className="max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto [&>button]:h-8">
           <TabsTrigger value="sales">Sales</TabsTrigger>
           <TabsTrigger value="store">Totals</TabsTrigger>
           <TabsTrigger value="payments">Payments</TabsTrigger>
@@ -404,6 +406,9 @@ export default function TypedDailyReport({
         </TabsList>
 
         <TabsContent value="sales">
+          <p className="mb-3 text-sm text-muted-foreground">
+            Enter sales here. Record items sold on credit in the Credit sales tab.
+          </p>
           <label className="mb-3 flex items-start gap-3 rounded-md border bg-muted/35 px-4 py-3">
             <input
               type="checkbox"
@@ -413,10 +418,9 @@ export default function TypedDailyReport({
               onChange={(event) => setDraft((current) => (current ? { ...current, noSales: event.target.checked } : current))}
             />
             <span className="text-sm">
-              <span className="font-medium">Nothing sold today</span>
+              <span className="font-medium">No sales entered here today</span>
               <span className="mt-0.5 block text-muted-foreground">
-                Records the day as traded with no sales, so it still counts as filed. Tick this instead of adding a
-                category and typing zeros.
+                Use this when you have no sales to enter here, including days with only credit sales or collections. Customer payments still count towards Total collected.
               </span>
             </span>
           </label>
@@ -424,7 +428,7 @@ export default function TypedDailyReport({
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">
               {draft.noSales
-                ? 'No sales recorded for this day'
+                ? 'No sales entered here for this day'
                 : `${visibleSales.length} ${visibleSales.length === 1 ? 'category' : 'categories'} in this report`}
             </p>
             <Select
@@ -561,6 +565,9 @@ export default function TypedDailyReport({
 
         <TabsContent value="payments">
           <section className="flex flex-col gap-5">
+            <p className="text-sm text-muted-foreground">
+              Enter payments received for sales entered here. Credit payments, deposits and exchange top-ups are included automatically below.
+            </p>
             {!paymentBalanced ? (
               <Alert variant="destructive">
                 <AlertCircle />
@@ -568,7 +575,7 @@ export default function TypedDailyReport({
                 <AlertDescription>Resolve the {money(Math.abs(totals.paymentVarianceCents), org.currency)} variance before submitting.</AlertDescription>
               </Alert>
             ) : (
-              <Alert><CheckCircle2 /><AlertTitle>Payments reconciled</AlertTitle><AlertDescription>Payment total matches net cash sales.</AlertDescription></Alert>
+              <Alert><CheckCircle2 /><AlertTitle>Payments reconciled</AlertTitle><AlertDescription>Payments entered here match the amount due on these sales.</AlertDescription></Alert>
             )}
             <FieldGroup className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
               {draft.payments.map((line) => (
@@ -578,16 +585,19 @@ export default function TypedDailyReport({
                 </Field>
               ))}
             </FieldGroup>
+            <DailyCollections collections={collections} currency={org.currency} />
           </section>
         </TabsContent>
 
         <TabsContent value="credit-notes">
           <CustomerTransactionsTabs
+            key={`${data.references.store?.id}-${selectedDate}`}
+            onChange={collections.refresh}
             storeId={data?.references.store?.id ?? null}
             businessDate={selectedDate}
             disabled={disabled}
             currency={org.currency}
-            paymentMethods={data?.references.paymentMethods ?? []}
+            paymentMethods={data.references.paymentMethods.filter((method) => method.available)}
             categories={data?.references.categories ?? []}
             section="credits"
           />
@@ -595,25 +605,29 @@ export default function TypedDailyReport({
 
         <TabsContent value="credit-sales">
           <CustomerTransactionsTabs
+            key={`${data.references.store?.id}-${selectedDate}`}
+            onChange={collections.refresh}
             storeId={data?.references.store?.id ?? null}
             businessDate={selectedDate}
             disabled={disabled}
             currency={org.currency}
-            paymentMethods={data?.references.paymentMethods ?? []}
+            paymentMethods={data.references.paymentMethods.filter((method) => method.available)}
             categories={data?.references.categories ?? []}
-            onCreditSalesChange={updateCreditSales}
             section="credit-sales"
           />
         </TabsContent>
 
         <TabsContent value="deposits">
           <CustomerTransactionsTabs
+            key={`${data.references.store?.id}-${selectedDate}`}
+            onChange={collections.refresh}
             storeId={data?.references.store?.id ?? null}
             businessDate={selectedDate}
             disabled={disabled}
             currency={org.currency}
-            paymentMethods={data?.references.paymentMethods ?? []}
+            paymentMethods={data.references.paymentMethods.filter((method) => method.available)}
             categories={data?.references.categories ?? []}
+            depositCents={collections.totals?.sources.deposit}
             section="deposits"
           />
         </TabsContent>

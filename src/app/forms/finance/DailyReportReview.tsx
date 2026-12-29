@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Check, Clock3, Download, LoaderCircle, LockOpen, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
+import { DailyCollections, useDailyCollections } from '@/components/forms/DailyCollections';
 import { PeriodReportDownload } from '@/components/reports/PeriodReportDownload';
 import { useOrg } from '@/components/providers/OrgProvider';
 import { useExpandable } from '@/hooks/use-expandable';
@@ -78,6 +79,7 @@ function ReportDetail({
   const categoryNames = useMemo(() => new Map(references.categories.map((item) => [item.id, item.name])), [references.categories]);
   const paymentNames = useMemo(() => new Map(references.paymentMethods.map((item) => [item.id, item.name])), [references.paymentMethods]);
   const totals = reportTotals(report);
+  const collections = useDailyCollections(report.storeId, report.businessDate, report.payments, paymentNames);
   const formatMoney = (value: number) => new Intl.NumberFormat('en-GH', { style: 'currency', currency, maximumFractionDigits: 2 }).format(value);
   const canEditCogs = report.status === 'submitted';
   const hasCogsEdits = Object.keys(cogsEdits).length > 0;
@@ -99,14 +101,15 @@ function ReportDetail({
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
         <section className="mb-6 grid grid-cols-2 gap-x-5 gap-y-4 sm:grid-cols-4">
           {[
-            ['Net sales', formatMoney(totals.net)],
-            ['Payments', formatMoney(totals.payments)],
+            ['Regular net sales', formatMoney(totals.net)],
+            ['Regular payments', formatMoney(totals.payments)],
+            ['Total collected', collections.totals ? formatMoney(collections.totals.totalCents / 100) : '—'],
             ['Variance', formatMoney(totals.variance)],
             ['Transactions', report.transactions.toLocaleString()],
             ['Footfall', report.footfall.toLocaleString()],
             ['Units sold', totals.units.toLocaleString()],
             ['Customers', report.totalCustomers.toLocaleString()],
-            ['Credit sales', formatMoney(totals.credit)],
+            ['Credit sales', collections.totals ? formatMoney(totals.credit + collections.creditSalesCents / 100) : '—'],
           ].map(([label, value]) => (
             <div key={label}><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-sm font-semibold">{value}</p></div>
           ))}
@@ -144,12 +147,13 @@ function ReportDetail({
         </section>
 
         <section className="mb-6">
-          <h3 className="mb-2 text-sm font-semibold">Payments</h3>
+          <h3 className="mb-2 text-sm font-semibold">Regular payments</h3>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {report.payments.map((line) => <div key={line.paymentMethodId} className="flex items-center justify-between border-b py-2 text-sm"><span className="text-muted-foreground">{paymentNames.get(line.paymentMethodId) ?? `Method ${line.paymentMethodId}`}</span><span className="font-medium">{formatMoney(Number(line.amount))}</span></div>)}
           </div>
         </section>
 
+        <DailyCollections collections={collections} currency={currency} />
         <Separator className="mt-6" />
         <section className="pt-5">
           <div className="mb-3 flex items-center gap-2">
@@ -224,7 +228,9 @@ export default function DailyReportReview() {
     return () => controller.abort();
   }, []);
 
+  const loadSequence = useRef(0);
   const load = useCallback(async () => {
+    const requestId = ++loadSequence.current;
     setLoading(true);
     setError(null);
     try {
@@ -236,11 +242,14 @@ export default function DailyReportReview() {
       }
       const response = await fetch(`/api/daily-reports?${params}`, { cache: 'no-store' });
       if (!response.ok) throw new Error(await responseError(response));
-      setData((await response.json()) as DailyReportsResponse);
+      const result = (await response.json()) as DailyReportsResponse;
+      if (requestId === loadSequence.current) setData(result);
     } catch (loadError) {
+      if (requestId !== loadSequence.current) return;
+      setData(null);
       setError((loadError as Error).message);
     } finally {
-      setLoading(false);
+      if (requestId === loadSequence.current) setLoading(false);
     }
   }, [date, status, storeId]);
 
@@ -279,6 +288,7 @@ export default function DailyReportReview() {
           businessDate: selected.businessDate,
           storeId: selected.storeId,
           status: 'submitted',
+          noSales: selected.noSales,
           transactions: selected.transactions,
           footfall: selected.footfall,
           totalCustomers: selected.totalCustomers,
@@ -346,7 +356,7 @@ export default function DailyReportReview() {
 
       {error ? <Alert variant="destructive"><AlertCircle /><AlertTitle>Review unavailable</AlertTitle><AlertDescription>{error}</AlertDescription></Alert> : null}
 
-      {loading && !data ? <Skeleton className="h-96 w-full" /> : (
+      {loading ? <Skeleton className="h-96 w-full" /> : (
         <div className="overflow-hidden rounded-md border bg-card shadow-sm">
           <Table>
             <TableHeader><TableRow><TableHead>Store</TableHead><TableHead>Date</TableHead><TableHead className="text-right">Net sales</TableHead><TableHead className="text-right">Transactions</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>

@@ -322,7 +322,7 @@ export function mergeDailyReportsResponses(
   };
 }
 
-function draftMoneyToCents(value: string): number {
+export function draftMoneyToCents(value: string): number {
   const normalized = value.trim();
   if (!/^\d{1,12}(?:\.\d{0,2})?$/.test(normalized)) return 0;
   const [whole, fraction = ''] = normalized.split('.');
@@ -336,7 +336,7 @@ export function calculateDailyReportTotals(draft: DailyReportDraft) {
   let returnCents = 0;
   let creditCents = 0;
   let unitsSold = 0;
-  for (const line of draft.sales) {
+  for (const line of draft.noSales ? [] : draft.sales) {
     grossCents += draftMoneyToCents(line.grossRevenue);
     cogsCents += draftMoneyToCents(line.cogs);
     discountCents += draftMoneyToCents(line.discounts);
